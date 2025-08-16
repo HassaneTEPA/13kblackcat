@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="fr">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Black Cat - Infinite Climber</title>
+    <style>
+        html,
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #222;
+        }
+
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="game"></canvas>
+    <script>
+        const canvas = document.getElementById('game');
+        const ctx = canvas.getContext('2d');
+
+        let gameOver = false;
+
+        // --- Physique / gameplay ---
+        let groundY = 0;
+        const G = 0.8;
+        const JUMP_VELOCITY = -19; // demandé
+        const MOVE_SPEED = 5;
+
+        // Portées théoriques
+        const MAX_ASCENT = (Math.abs(JUMP_VELOCITY) ** 2) / (2 * G); // ~225 px
+        const AIR_FRAMES = Math.round(2 * Math.abs(JUMP_VELOCITY) / G); // ~48
+        const MAX_H_REACH = MOVE_SPEED * AIR_FRAMES; // ~240 px
+
+        // Décalage horizontal minimal requis entre plateformes
+        const MIN_H_FRACTION = 0.35; // ~35% de ta portée horizontale
+        const MIN_H_ABS = 80;        // ou au moins 80 px
+
+        // Monde
+        let platforms = [];
+        let camY = 0;
+        let groundEnabled = true;
+
+        // --- Starfield (perf) ---
+        const STARS_PER_SCREEN = 70;        // ↓ densité par écran
+        const STAR_BAND_SCREENS = 1.0;      // génération par bandes d'1 écran
+        const STAR_KEEP_SCREENS = 1.6;      // on ne garde que ~±1.6 écrans autour de la caméra
+        const MAX_STARS = Math.ceil(STARS_PER_SCREEN * (STAR_KEEP_SCREENS * 2 + 0.5)); // cap dur
+        let stars = []; // {x,y,r,depth,phase,speed}
+
+        const STAR_PAD = 40;              // marge d’affichage pour ne pas popper au bord
+        const AVG_DEPTH = 0.8;            // profondeur “moyenne” pour approx lors de la génération
+
+        // Réduction progressive des largeurs de plateformes avec la hauteur
+        const BASE_MIN_W = 310, BASE_MAX_W = 370; // en bas
+        const TARGET_MIN_W = 60, TARGET_MAX_W = 100; // tout en haut
+        const WIDTH_HEIGHT_SCALE = 40000; // ~hauteur (px) pour atteindre la taille cible
+        let startPlatY = 0; // y de la plateforme de départ (référence)
+
+        // --- Pression temporelle (auto-scroll caméra vers le haut) ---
+        let maxClimbPx = 0;                // progression maximale en pixels (depuis le départ)
+        const SCROLL_BASE = 0.18;          // vitesse de base plus douce (px/frame)
+        const SCROLL_CAP = 2.2;           // vitesse maximale plus basse
+        const SCROLL_HEIGHT_SCALE = 50000;   // hauteur (~px) pour atteindre ~100% de difficulté
+
+        // Utils
+        const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+        const rndi = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+        const lerp = (a, b, t) => a + (b - a) * t;
+        const easeOutCubic = t => 1 - Math.pow(1 - t, 3); // 0→1 (doux et progressif)
+        function widthRangeAtY(y) {
+            // Plus y est petit (plus haut), plus on rapproche la largeur de la cible
+            const climb = Math.max(0, startPlatY - y);
+            const tRaw = clamp(climb / WIDTH_HEIGHT_SCALE, 0, 1);
+            const t = easeOutCubic(tRaw);
+            const minWnow = Math.max(40, Math.floor(lerp(BASE_MIN_W, TARGET_MIN_W, t)));
+            const maxWnow = Math.max(minWnow + 20, Math.floor(lerp(BASE_MAX_W, TARGET_MAX_W, t)));
+            return { minW: minWnow, maxW: maxWnow };
+        }
+
+        function resetGame() {
+            // Recrée le monde de départ
+            seedPlatforms();
+            startPlatY = platforms[0].y;
+
+            // Joueur
+            player.x = 50;
+            player.y = groundY - player.h;
+            player.vx = 0; player.vy = 0;
+            player.onGround = true;
+            player.hitGround = true;
+            player.facing = 1;
+
+            // Caméra / sol
+            camY = 0;
+            groundEnabled = true;
+
+            // Étoiles
+            seedStars();
+
+            // Difficulté
+            maxClimbPx = 0;
+
+            // Anim / état
+            animT = 0;
+            gameOver = false;
+        }
+
+        function seedStars() {
+            stars = [];
+            const top = camY - canvas.height * STAR_KEEP_SCREENS;
+            const bot = camY + canvas.height * STAR_KEEP_SCREENS;
+            const bands = Math.ceil((bot - top) / (canvas.height * STAR_BAND_SCREENS));
+            for (let b = 0; b < bands; b++) {
+                addStarBand(top + b * canvas.height * STAR_BAND_SCREENS,
+                    top + (b + 1) * canvas.height * STAR_BAND_SCREENS);
+            }
+            // sécurité cap
+            if (stars.length > MAX_STARS) stars.length = MAX_STARS;
+        }
+
+        function addStarBand(yMin, yMax) {
+            const count = Math.max(1, Math.floor(STARS_PER_SCREEN * STAR_BAND_SCREENS));
+            for (let i = 0; i < count; i++) {
+                const depth = 0.55 + Math.random() * 0.45;
+                const rBase = 0.6 + Math.random() * 1.0;             // rayon de base
+                stars.push({
+                    x: Math.random() * canvas.width,
+                    y: yMin + Math.random() * (yMax - yMin),           // coord monde
+                    r: rBase * depth * 1.6,                            // taille ~ profondeur
+                    depth,
+                    phase: Math.random() * Math.PI * 2,                // phase twinkle
+                    speed: 0.02 + Math.random() * 0.05                 // vitesse twinkle
+                });
+            }
+        }
+
+        function ensureStarsAbove() {
+            // plus haute étoile en screen-space
+            const minSy = stars.length
+                ? stars.reduce((m, s) => Math.min(m, s.y - camY * s.depth), Infinity)
+                : Infinity;
+
+            const bandHeight = canvas.height * STAR_BAND_SCREENS;
+            // si on n'a plus d'étoiles suffisamment au-dessus, on ajoute une bande juste au-dessus du haut d'écran
+            if (minSy > -STAR_PAD - bandHeight * 0.5) {
+                // place la bande entre sy = -STAR_PAD - bandHeight .. -STAR_PAD
+                const yMaxWorld = camY * AVG_DEPTH - STAR_PAD;               // juste au-dessus du haut
+                const yMinWorld = yMaxWorld - bandHeight;                    // une hauteur d'écran au-dessus
+                addStarBand(yMinWorld, yMaxWorld);
+                if (stars.length > MAX_STARS) stars.length = MAX_STARS;
+            }
+        }
+
+        function ensureStarsBelow() {
+            const maxSy = stars.length
+                ? stars.reduce((m, s) => Math.max(m, s.y - camY * s.depth), -Infinity)
+                : -Infinity;
+
+            const bandHeight = canvas.height * STAR_BAND_SCREENS;
+            // si on n'a plus d'étoiles suffisamment en dessous, ajoute une bande sous l'écran
+            if (maxSy < canvas.height + STAR_PAD + bandHeight * 0.5) {
+                // place la bande entre sy = canvas.height + STAR_PAD .. + STAR_PAD + bandHeight
+                const yMinWorld = camY * AVG_DEPTH + canvas.height + STAR_PAD;
+                const yMaxWorld = yMinWorld + bandHeight;
+                addStarBand(yMinWorld, yMaxWorld);
+                if (stars.length > MAX_STARS) stars.length = MAX_STARS;
+            }
+        }
+
+        function cullStarsBelow() {
+            // culling en coordonnées écran (avec parallaxe)
+            stars = stars.filter(s => {
+                const sy = s.y - camY * s.depth;
+                return sy >= -STAR_PAD && sy <= canvas.height + STAR_PAD;
+            });
+        }
+
+        // Joueur
+        const player = { x: 50, y: 0, w: 40, h: 40, vx: 0, vy: 0, onGround: false, hitGround: true, facing: 1 };
+        let animT = 0; // timer pour l'animation
+
+        // Génération atteignable
+        const marginX = 12;
+        const minW = 110, maxW = 220;
+        const minStep = 90;
+        const maxStep = Math.floor(Math.min(Math.max(140, MAX_ASCENT - 20), 220));
+
+        function nextPlatform(prev) {
+            // Hauteur (même logique qu'avant)
+            const y = prev.y - rndi(minStep, maxStep);
+
+            // Largeur (si tu as widthRangeAtY(), on l’utilise; sinon minW/maxW)
+            let w;
+            if (typeof widthRangeAtY === 'function') {
+                const { minW: curMinW, maxW: curMaxW } = widthRangeAtY(y);
+                w = rndi(curMinW, curMaxW);
+            } else {
+                w = rndi(minW, maxW);
+            }
+
+            // On impose un écart horizontal minimal
+            const prevCenter = prev.x + prev.w / 2;
+            const MIN_H_DIST = Math.max(MIN_H_ABS, Math.floor(MIN_H_FRACTION * MAX_H_REACH));
+
+            // Bornes atteignables (en restant dans l'écran)
+            const rx1 = clamp(prevCenter - MAX_H_REACH - w / 2, marginX, canvas.width - marginX - w);
+            const rx2 = clamp(prevCenter + MAX_H_REACH - w / 2, marginX, canvas.width - marginX - w);
+
+            // Zone "interdite" autour de la plateforme précédente (centres)
+            const fc1 = prevCenter - MIN_H_DIST; // bord gauche de la zone interdite (centre)
+            const fc2 = prevCenter + MIN_H_DIST; // bord droit
+
+            // Convertir la zone interdite (centres) en zone interdite pour x (gauche du rect)
+            const forbidX1 = fc1 - w / 2;
+            const forbidX2 = fc2 - w / 2;
+
+            // Deux intervalles autorisés: à gauche OU à droite de la zone interdite, et dans [rx1, rx2]
+            const leftStart = rx1;
+            const leftEnd = Math.min(rx2, forbidX1);
+            const rightStart = Math.max(rx1, forbidX2);
+            const rightEnd = rx2;
+
+            const candidates = [];
+            if (leftStart <= leftEnd) candidates.push({ a: leftStart, b: leftEnd });
+            if (rightStart <= rightEnd) candidates.push({ a: rightStart, b: rightEnd });
+
+            let x;
+            if (candidates.length === 0) {
+                // Cas bord d'écran: on place au plus loin atteignable
+                x = (prevCenter < canvas.width / 2) ? rx2 : rx1;
+            } else {
+                // Choisir aléatoirement un intervalle valide puis une position dedans
+                const seg = candidates[rndi(0, candidates.length - 1)];
+                x = rndi(seg.a, seg.b);
+            }
+
+            return { x, y, w, h: 14 };
+        }
+
+        function seedPlatforms() {
+            platforms = [];
+            const startW = Math.min(320, Math.max(200, Math.floor(canvas.width * 0.35)));
+            const start = { x: (canvas.width - startW) / 2, y: groundY - 60, w: startW, h: 14 };
+            platforms.push(start);
+
+            startPlatY = start.y; // <-- référence pour la réduction des largeurs
+
+            let cur = start;
+            let currentY = cur.y - rndi(minStep, maxStep);
+            const topOfScreen = 0.10 * canvas.height;
+            while (currentY > topOfScreen) {
+                const p = nextPlatform(cur);
+                platforms.push(p);
+                cur = p;
+                currentY = cur.y - rndi(minStep, maxStep);
+            }
+        }
+
+        function highestPlatformY() {
+            return platforms.reduce((m, p) => Math.min(m, p.y), Infinity);
+        }
+
+        function ensurePlatformsAbove() {
+            const targetTop = camY - canvas.height * 0.6; // génère au-dessus de la vue
+            let topY = highestPlatformY();
+            let ref = platforms.reduce((acc, p) => (p.y < acc.y ? p : acc), platforms[0] || { y: groundY - 60, x: canvas.width / 2 - 100, w: 200, h: 14 });
+            while (topY > targetTop) {
+                const p = nextPlatform(ref);
+                platforms.push(p);
+                ref = p;
+                topY = Math.min(topY, p.y);
+            }
+        }
+
+        function cullPlatformsBelow() {
+            const killY = camY + canvas.height + 200;
+            platforms = platforms.filter(p => p.y < killY);
+        }
+
+        // Resize
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            groundY = canvas.height - 40;
+            seedPlatforms();
+
+            // poser le joueur
+            player.y = groundY - player.h;
+            player.x = 50;
+            player.vx = 0; player.vy = 0;
+            player.onGround = true;
+            player.hitGround = true;
+
+            // caméra & sol
+            camY = 0;
+            groundEnabled = true;
+
+            // étoiles
+            seedStars();
+
+            // difficulté / progression
+            maxClimbPx = 0;
+
+            gameOver = false;
+        }
+        addEventListener('resize', resize);
+        resize();
+
+        function tryRestart() {
+            if (gameOver) resetGame();
+        }
+
+        // Input
+        const keys = { left: false, right: false };
+        function tryJump() { if (gameOver)return; if (player.hitGround) { player.vy = JUMP_VELOCITY; player.onGround = false; player.hitGround = false; } }
+        function tryRestart() {
+            if (gameOver) resetGame();
+        }
+
+        addEventListener('keydown', e => {
+            if (e.code === 'Enter') tryRestart();
+        });
+        addEventListener('mousedown', tryRestart);
+        addEventListener('touchstart', e => { e.preventDefault(); tryRestart(); }, { passive: false });
+
+        addEventListener('keydown', e => {
+            if (e.code === 'Enter') tryRestart();
+        });
+        addEventListener('mousedown', tryRestart);
+        addEventListener('touchstart', e => { e.preventDefault(); tryRestart(); }, { passive: false });
+        addEventListener('keydown', e => {
+            if (e.code === 'ArrowLeft' || e.code === 'KeyA') keys.left = true;
+            if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.right = true;
+            if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); tryJump(); }
+        });
+        addEventListener('keyup', e => {
+            if (e.code === 'ArrowLeft' || e.code === 'KeyA') keys.left = false;
+            if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.right = false;
+        });
+        addEventListener('mousedown', tryJump);
+        addEventListener('touchstart', e => { e.preventDefault(); tryJump(); }, { passive: false });
+
+        // Update/draw
+        function step() {
+            if (gameOver) return; // on fige la physique quand c'est fini
+
+            // Mouvement horizontal
+            if (keys.left) { player.x -= MOVE_SPEED; player.facing = 1; }
+            if (keys.right) { player.x += MOVE_SPEED; player.facing = -1; }
+
+            // Bords écran
+            if (player.x < 0) player.x = 0;
+            if (player.x + player.w > canvas.width) player.x = canvas.width - player.w;
+
+            // Physique verticale
+            const prevY = player.y;
+            player.vy += G;
+            player.y += player.vy;
+
+            // Collision plateformes (one-way)
+            player.onGround = false;
+            if (player.vy >= 0) {
+                for (const p of platforms) {
+                    const wasAboveTop = prevY + player.h <= p.y;
+                    const nowBelowTop = player.y + player.h >= p.y;
+                    const overlapX = player.x + player.w > p.x && player.x < p.x + p.w;
+                    if (wasAboveTop && nowBelowTop && overlapX) {
+                        player.y = p.y - player.h;
+                        player.vy = 0;
+                        player.onGround = true;
+                        player.hitGround = true;
+                        break;
+                    }
+                }
+            }
+
+            // Sol tant qu'actif
+            if (groundEnabled && !player.onGround && player.y + player.h >= groundY) {
+                player.y = groundY - player.h;
+                player.vy = 0;
+                player.onGround = true;
+                player.hitGround = true;
+            }
+
+            // --- Caméra : suit vers le haut si le joueur dépasse la bande ---
+            const screenY = player.y - camY;
+            const band = canvas.height * 0.35;
+            if (screenY < band) camY -= (band - screenY);
+
+            // --- Pression temporelle : caméra auto-scroll progressive ---
+            const climbNow = Math.max(0, (groundY - player.h) - player.y);
+            if (climbNow > maxClimbPx) maxClimbPx = climbNow;
+
+            // tRaw augmente avec la hauteur, mais reste dans [0,1]
+            const tRaw = clamp(maxClimbPx / SCROLL_HEIGHT_SCALE, 0, 1);
+            // easing pour une montée progressive (lent au début, plafonne en douceur)
+            const t = easeOutCubic(tRaw);
+
+            // interpolation entre base et cap
+            if (player.y < groundY - canvas.height * 0.5) {
+                const autoScroll = lerp(SCROLL_BASE, SCROLL_CAP, t);
+                camY -= autoScroll;
+            }
+
+            // Désactiver le sol quand on l'a quitté
+            if (groundEnabled && camY < groundY - canvas.height) groundEnabled = false;
+
+            // Génération/Nettoyage
+            ensurePlatformsAbove();
+            cullPlatformsBelow();
+            ensureStarsAbove();
+            ensureStarsBelow();
+            cullStarsBelow();
+
+            // Mort si on sort par le bas
+            if (player.y - camY > canvas.height + 4) {
+                gameOver = true;
+            }
+
+            animT += 0.2;
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Fond (nuit plus claire)
+            const g = ctx.createLinearGradient(0, 0, 0, canvas.height);
+            g.addColorStop(0, '#151b2e');  // plus clair en haut
+            g.addColorStop(1, '#2a314a');  // bleu nuit doux
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Étoiles (parallaxe + twinkle)
+            ctx.save();
+            for (const s of stars) {
+                const sy = s.y - camY * s.depth;         // parallaxe
+                if (sy < -10 || sy > canvas.height + 10) continue;
+
+                // twinkle quantifié (moins de changements d'alpha)
+                const alpha = 0.55 + 0.45 * Math.sin((animT * s.speed + s.phase));
+                const aQ = Math.round(alpha * 8) / 8;    // 8 niveaux → moins de state changes
+                ctx.globalAlpha = aQ;
+                ctx.fillStyle = '#dfe6ff';
+
+                if (s.r < 1.1) {
+                    ctx.fillRect(s.x | 0, sy | 0, 1, 1);
+                } else {
+                    ctx.beginPath();
+                    ctx.arc(s.x, sy, s.r, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+            ctx.restore();
+            ctx.globalAlpha = 1;
+
+            // Sol (si encore actif)
+            if (groundEnabled) {
+                ctx.fillStyle = '#444';
+                ctx.fillRect(0, groundY - camY, canvas.width, 40);
+            }
+
+            // Plateformes
+            ctx.fillStyle = '#777';
+            for (const p of platforms) {
+                const sy = p.y - camY;
+                if (sy > canvas.height + 50) continue;
+                if (sy + p.h < -50) continue;
+                ctx.fillRect(p.x, sy, p.w, p.h);
+            }
+
+            // Joueur — Chat noir avec rebond + flip
+            (function drawCat() {
+                const cx = player.x + player.w / 2;
+                const cy = player.y - camY + player.h / 2;
+
+                // Rebond léger : au sol => bob sinusoïdal, en l’air => amorti
+                const bob = player.onGround ? Math.sin(animT * 0.2) * 1.5 : Math.sin(animT * 0.2) * 0.5;
+
+                // Légère inclinaison selon entrée de direction (optionnel, discret)
+                const tilt = (keys.right ? 1 : keys.left ? -1 : 0) * 0.08;
+
+                ctx.save();
+                ctx.translate(cx, cy + bob);
+                ctx.rotate(tilt);
+                ctx.scale(player.facing, 1); // flip gauche/droite
+
+                // Ombre au sol
+                ctx.fillStyle = 'rgba(0,0,0,0.3)';
+                ctx.beginPath();
+                ctx.ellipse(0, player.h * 0.6, player.w * 0.9, 5, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Couleur principale du chat
+                ctx.fillStyle = '#111';
+                ctx.strokeStyle = '#111';
+
+                // Corps
+                ctx.beginPath();
+                ctx.ellipse(0, 0, player.w * 0.45, player.h * 0.4, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Tête
+                ctx.beginPath();
+                ctx.arc(-player.w * 0.4, -player.h * 0.3, player.w * 0.25, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Oreilles
+                ctx.beginPath();
+                ctx.moveTo(-player.w * 0.55, -player.h * 0.55);
+                ctx.lineTo(-player.w * 0.35, -player.h * 0.78);
+                ctx.lineTo(-player.w * 0.25, -player.h * 0.45);
+                ctx.closePath(); ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(-player.w * 0.25, -player.h * 0.45);
+                ctx.lineTo(-player.w * 0.05, -player.h * 0.75);
+                ctx.lineTo(0, -player.h * 0.45);
+                ctx.closePath(); ctx.fill();
+
+                // Queue (petit balancement)
+                const wag = Math.sin(animT * 0.25) * 0.2;
+                ctx.lineWidth = 4;
+                ctx.beginPath();
+                ctx.moveTo(player.w * 0.45, -player.h * 0.1);
+                ctx.quadraticCurveTo(player.w * (0.85 + wag), -player.h * 0.8, player.w * 0.2, -player.h * 0.5);
+                ctx.stroke();
+
+                // Yeux (verts discrets)
+                ctx.fillStyle = '#3f6';
+                ctx.beginPath();
+                ctx.arc(-player.w * 0.48, -player.h * 0.32, 2, 0, Math.PI * 2);
+                ctx.arc(-player.w * 0.35, -player.h * 0.32, 2, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.restore();
+            })();
+
+            // Effet visuel de pression (bande sombre qui “monte” depuis le bas)
+            const h = Math.min(canvas.height, 140);
+            const fog = ctx.createLinearGradient(0, canvas.height - h, 0, canvas.height);
+            fog.addColorStop(0, 'rgba(0,0,0,0)');
+            fog.addColorStop(1, 'rgba(0,0,0,0.45)');
+            ctx.fillStyle = fog;
+            ctx.fillRect(0, canvas.height - h, canvas.width, h);
+
+            if (gameOver) {
+                // voile
+                ctx.fillStyle = 'rgba(0,0,0,0.6)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // texte centré
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 28px system-ui, sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('Game Over', canvas.width / 2, canvas.height / 2 - 16);
+
+                ctx.font = '16px system-ui, sans-serif';
+                ctx.fillText('Entrée / Clic pour rejouer', canvas.width / 2, canvas.height / 2 + 16);
+            }
+        }
+
+        function loop() { step(); draw(); requestAnimationFrame(loop); }
+        loop();
+    </script>
+</body>
+
+</html>
